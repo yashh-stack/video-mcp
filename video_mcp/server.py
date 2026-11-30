@@ -308,11 +308,29 @@ async def search_tools(query: str) -> dict[str, Any]:
 def main() -> None:
     import os
     settings = get_settings()
-    logger.info("mcp_server_starting", work_dir=str(settings.work_dir))
+    bind_host = os.getenv("BIND_HOST", "127.0.0.1")
+    port = int(os.getenv("PORT", "8000"))
+    mcp_api_key = os.getenv("MCP_API_KEY")
+    is_cloud_run = bool(os.getenv("K_SERVICE"))
+
+    if bind_host == "0.0.0.0" and not mcp_api_key and not is_cloud_run:
+        logger.warning(
+            "security_warning_public_bind",
+            message="Server is binding to 0.0.0.0 without MCP_API_KEY authentication outside Cloud Run.",
+            bind_host=bind_host,
+            port=port,
+        )
+
+    logger.info(
+        "mcp_server_starting",
+        work_dir=str(settings.work_dir),
+        host=bind_host,
+        port=port,
+    )
     mcp.run(
         transport="streamable-http",
-        host="0.0.0.0",
-        port=int(os.getenv("PORT", 8000)),
+        host=bind_host,
+        port=port,
     )
 
 if __name__ == "__main__":
