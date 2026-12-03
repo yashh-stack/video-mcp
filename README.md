@@ -1,6 +1,6 @@
 # 🎥 Video MCP: The Production-Grade AI Video Generation MCP Server
 
-[![CI Status](https://github.com/Yashsh101/video-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Yashsh101/video-mcp/actions)
+[![CI Status](https://github.com/yashh-stack/video-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/yashh-stack/video-mcp/actions)
 [![PyPI version](https://badge.fury.io/py/video-mcp.svg)](https://badge.fury.io/py/video-mcp)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Python Version](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)](https://www.python.org/)
