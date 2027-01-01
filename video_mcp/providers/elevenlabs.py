@@ -1,3 +1,4 @@
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -5,7 +6,7 @@ from typing import Any
 
 import httpx
 import structlog
-from tenacity import retry, retry_if_result, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from video_mcp.config import get_settings
 from video_mcp.errors import ErrorCode, MCPVideoError, raise_provider_error
@@ -14,10 +15,29 @@ from video_mcp.models.results import AudioResult
 
 logger = structlog.get_logger()
 
-def _is_rate_limit(exception: Exception) -> bool:
+VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _validate_voice_id(voice_id: str) -> str:
+    """Validate ElevenLabs voice_id to prevent URL path injection."""
+    if not VOICE_ID_RE.fullmatch(voice_id):
+        raise MCPVideoError(
+            f"Invalid ElevenLabs voice_id: '{voice_id}'. "
+            "Must match ^[A-Za-z0-9_-]{1,64}$.",
+            ErrorCode.INVALID_INPUT,
+            provider="elevenlabs",
+        )
+    return voice_id
+
+
+def _is_rate_limit(exception: BaseException) -> bool:
+    """Return True if exception represents an HTTP 429 rate-limit error."""
+    if isinstance(exception, MCPVideoError):
+        return exception.status_code == 429
     if isinstance(exception, httpx.HTTPStatusError):
         return exception.response.status_code == 429
     return False
+
 
 def get_audio_duration(path: Path) -> float:
     """Gets audio duration using ffprobe or falls back to size-based estimation."""
@@ -27,14 +47,15 @@ def get_audio_duration(path: Path) -> float:
             "-v", "error",
             "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1",
-            str(path)
+            str(path),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)  # noqa: S603
         return float(res.stdout.strip())
     except Exception:
         # Fallback: MP3 typical bitrate (128kbps) is 16,000 bytes per second
         size = path.stat().st_size
         return max(0.5, float(size) / 16000.0)
+
 
 class ElevenLabsProvider:
     def __init__(self, api_key: str | None = None) -> None:
@@ -58,7 +79,7 @@ class ElevenLabsProvider:
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
-        retry=retry_if_result(_is_rate_limit),
+        retry=retry_if_exception(_is_rate_limit),
         reraise=True,
     )
     async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
@@ -79,7 +100,8 @@ class ElevenLabsProvider:
     ) -> AudioResult:
         """Synthesizes text script to voiceover audio file using ElevenLabs."""
         start_time = time.monotonic()
-        
+        safe_voice_id = _validate_voice_id(voice_id)
+
         # Validate and prepare output destination
         final_output = validate_output_path(output_path, ".mp3")
 
@@ -95,30 +117,36 @@ class ElevenLabsProvider:
 
         # Make request directly streaming content
         headers = self._get_headers()
-        url = f"{self.base_url.rstrip('/')}/text-to-speech/{voice_id}"
-        
+        url = f"{self.base_url.rstrip('/')}/text-to-speech/{safe_voice_id}"
+
         try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                async with client.stream("POST", url, headers=headers, json=payload) as response:
-                    if response.status_code >= 400:
-                        body_text = await response.aread()
-                        raise_provider_error("elevenlabs", response.status_code, body_text.decode("utf-8"))
-                    
-                    with open(final_output, "wb") as f:
-                        async for chunk in response.aiter_bytes():
-                            f.write(chunk)
+            async with (
+                httpx.AsyncClient(timeout=60.0) as client,
+                client.stream("POST", url, headers=headers, json=payload) as response,
+            ):
+                if response.status_code >= 400:
+                    body_text = await response.aread()
+                    raise_provider_error(
+                        "elevenlabs",
+                        response.status_code,
+                        body_text.decode("utf-8"),
+                    )
+
+                with final_output.open("wb") as f:
+                    async for chunk in response.aiter_bytes():
+                        f.write(chunk)
         except Exception as e:
             if isinstance(e, MCPVideoError):
-                raise e
+                raise
             raise MCPVideoError(
                 f"ElevenLabs connection failure: {e}",
                 ErrorCode.PROVIDER_ERROR,
                 provider="elevenlabs",
-            )
+            ) from e
 
         duration = get_audio_duration(final_output)
         char_count = len(script)
-        
+
         # ElevenLabs charges 1 credit per character
         cost = float(char_count)
 
@@ -135,7 +163,7 @@ class ElevenLabsProvider:
         return AudioResult(
             output_path=str(final_output),
             duration_seconds=duration,
-            voice_id=voice_id,
+            voice_id=safe_voice_id,
             character_count=char_count,
             cost_credits=cost,
         )
@@ -144,14 +172,14 @@ class ElevenLabsProvider:
         """Lists available voice identifiers."""
         response = await self._request("GET", "/voices")
         data = response.json()
-        voices = []
-        for v in data.get("voices", []):
-            voices.append({
+        return [
+            {
                 "id": v.get("voice_id"),
                 "name": v.get("name"),
                 "category": v.get("category"),
-            })
-        return voices
+            }
+            for v in data.get("voices", [])
+        ]
 
     async def get_remaining_chars(self) -> int:
         """Fetch remaining character balance."""

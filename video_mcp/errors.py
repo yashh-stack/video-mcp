@@ -1,7 +1,7 @@
-from enum import Enum
+from enum import StrEnum
 
 
-class ErrorCode(str, Enum):
+class ErrorCode(StrEnum):
     PATH_VIOLATION = "PATH_VIOLATION"
     PROVIDER_ERROR = "PROVIDER_ERROR"
     QUOTA_EXCEEDED = "QUOTA_EXCEEDED"
@@ -9,6 +9,7 @@ class ErrorCode(str, Enum):
     INVALID_INPUT = "INVALID_INPUT"
     ASSEMBLY_FAILED = "ASSEMBLY_FAILED"
     FILE_NOT_FOUND = "FILE_NOT_FOUND"
+
 
 class MCPVideoError(Exception):
     def __init__(
@@ -18,6 +19,7 @@ class MCPVideoError(Exception):
         hint: str | None = None,
         recoverable: bool = False,
         provider: str | None = None,
+        status_code: int | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -25,11 +27,13 @@ class MCPVideoError(Exception):
         self.hint = hint
         self.recoverable = recoverable
         self.provider = provider
+        self.status_code = status_code
 
     def __str__(self) -> str:
         prov_str = f" [{self.provider}]" if self.provider else ""
         hint_str = f" Hint: {self.hint}" if self.hint else ""
         return f"{self.code.value}{prov_str}: {self.message}{hint_str}"
+
 
 def raise_provider_error(provider: str, status_code: int, body: str) -> None:
     """Maps HTTP status codes from providers to typed MCPVideoErrors."""
@@ -43,7 +47,7 @@ def raise_provider_error(provider: str, status_code: int, body: str) -> None:
         code = ErrorCode.QUOTA_EXCEEDED
         hint = "Wait before retrying or top up your account balance."
         recoverable = True
-    elif status_code == 401 or status_code == 403:
+    elif status_code in {401, 403}:
         message = f"Authentication failed for provider {provider}"
         code = ErrorCode.PROVIDER_ERROR
         hint = f"Check that your {provider.upper()}_API_KEY is configured correctly."
@@ -59,4 +63,5 @@ def raise_provider_error(provider: str, status_code: int, body: str) -> None:
         hint=hint,
         recoverable=recoverable,
         provider=provider,
+        status_code=status_code,
     )

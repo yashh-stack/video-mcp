@@ -6,7 +6,7 @@ We take the security of Video MCP seriously. If you believe you have found a sec
 
 **Please do not report security vulnerabilities through public GitHub issues.**
 
-Instead, send a detailed security report to `security@fastmcp.app` (or the repository maintainer's email).
+Instead, report it privately via [GitHub Security Advisories](https://github.com/yashh-stack/video-mcp/security/advisories/new) so the repository maintainers can triage it securely.
 
 Please include:
 * A description of the vulnerability and its potential impact.

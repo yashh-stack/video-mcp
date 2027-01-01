@@ -10,6 +10,21 @@ from video_mcp.models.results import VideoResult
 
 logger = structlog.get_logger()
 
+
+def _escape_ffmpeg_filter_path(path: Path) -> str:
+    """Escape a filesystem path for safe interpolation inside FFmpeg single quotes.
+
+    In FFmpeg's ``av_get_token()`` parser, backslash is literal inside single
+    quotes and ``'`` closes the quoted segment. Escape literal apostrophes as
+    ``'\\''`` (close quote, escaped quote, reopen quote), normalize ``\\`` to
+    ``/``, and escape filtergraph/option delimiters.
+    """
+    escaped = str(path).replace("\\", "/")
+    for char in (":", ",", ";", "[", "]"):
+        escaped = escaped.replace(char, f"\\{char}")
+    return escaped.replace("'", r"'\''")
+
+
 def get_video_properties(path: Path) -> dict[str, Any]:
     """Retrieves width, height, fps, and duration from video container using ffprobe."""
     try:
@@ -17,9 +32,9 @@ def get_video_properties(path: Path) -> dict[str, Any]:
             "ffprobe", "-v", "error", "-select_streams", "v:0",
             "-show_entries", "stream=width,height,avg_frame_rate,duration",
             "-of", "csv=p=0",
-            str(path)
+            str(path),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)  # noqa: S603
         parts = res.stdout.strip().split(",")
         width = int(parts[0])
         height = int(parts[1])
@@ -28,7 +43,7 @@ def get_video_properties(path: Path) -> dict[str, Any]:
             fps = int(round(float(fps_parts[0]) / float(fps_parts[1])))
         else:
             fps = int(round(float(parts[2])))
-        
+
         # Duration check
         duration = 0.0
         if len(parts) > 3 and parts[3] and parts[3] != "N/A":
@@ -39,9 +54,11 @@ def get_video_properties(path: Path) -> dict[str, Any]:
                 "ffprobe", "-v", "error",
                 "-show_entries", "format=duration",
                 "-of", "csv=p=0",
-                str(path)
+                str(path),
             ]
-            res_fmt = subprocess.run(cmd_fmt, capture_output=True, text=True, check=True)
+            res_fmt = subprocess.run(  # noqa: S603
+                cmd_fmt, capture_output=True, text=True, check=True, timeout=30
+            )
             val = res_fmt.stdout.strip()
             if val and val != "N/A":
                 duration = float(val)
@@ -49,6 +66,7 @@ def get_video_properties(path: Path) -> dict[str, Any]:
     except Exception:
         # Fallback values
         return {"width": 1080, "height": 1920, "fps": 30, "duration": 5.0}
+
 
 async def trim_clip(
     input_path: str,
@@ -86,17 +104,17 @@ async def trim_clip(
         calc_dur = end_time - start_time
         cmd += ["-t", f"{calc_dur:.3f}"]
 
-    # Copy streams if possible, otherwise re-encode. Since it's trim, stream copying is fast and safe.
+    # Stream copy is fast and safe for trim operations.
     cmd += ["-c", "copy", str(validated_out)]
 
     logger.info("trim_clip_start", cmd=cmd)
     try:
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300)  # noqa: S603
     except subprocess.CalledProcessError as e:
         raise MCPVideoError(
             f"FFmpeg trim failed: {e.stderr}",
             ErrorCode.ASSEMBLY_FAILED,
-        )
+        ) from e
 
     props = get_video_properties(validated_out)
     return VideoResult(
@@ -109,6 +127,7 @@ async def trim_clip(
         provider_used="ffmpeg",
         cost_credits=0.0,
     )
+
 
 async def add_audio_to_video(
     video_path: str,
@@ -141,29 +160,33 @@ async def add_audio_to_video(
         cmd += [
             "-filter_complex", f"[1:a]volume={volume}[aout]",
             "-map", "0:v", "-map", "[aout]",
-            "-c:v", "copy", "-c:a", "aac", str(validated_out)
+            "-c:v", "copy", "-c:a", "aac", str(validated_out),
         ]
     elif mode == "mix":
         # Mix audio streams
+        mix_filter = (
+            f"[0:a]volume=1.0[a0];[1:a]volume={volume}[a1];"
+            "[a0][a1]amix=inputs=2:duration=first[aout]"
+        )
         cmd += [
-            "-filter_complex", f"[0:a]volume=1.0[a0];[1:a]volume={volume}[a1];[a0][a1]amix=inputs=2:duration=first[aout]",
+            "-filter_complex", mix_filter,
             "-map", "0:v", "-map", "[aout]",
-            "-c:v", "copy", "-c:a", "aac", str(validated_out)
+            "-c:v", "copy", "-c:a", "aac", str(validated_out),
         ]
     else:  # overlay / add as secondary track
         cmd += [
             "-map", "0:v", "-map", "0:a?", "-map", "1:a",
-            "-c:v", "copy", "-c:a", "aac", str(validated_out)
+            "-c:v", "copy", "-c:a", "aac", str(validated_out),
         ]
 
     logger.info("add_audio_to_video_start", cmd=cmd)
     try:
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300)  # noqa: S603
     except subprocess.CalledProcessError as e:
         raise MCPVideoError(
             f"FFmpeg audio injection failed: {e.stderr}",
             ErrorCode.ASSEMBLY_FAILED,
-        )
+        ) from e
 
     props = get_video_properties(validated_out)
     return VideoResult(
@@ -176,6 +199,7 @@ async def add_audio_to_video(
         provider_used="ffmpeg",
         cost_credits=0.0,
     )
+
 
 async def add_subtitles(
     video_path: str,
@@ -199,34 +223,32 @@ async def add_subtitles(
     validated_srt = validate_input_path(srt_path)
     validated_out = validate_output_path(output_path, ".mp4")
 
-    # Define subtitles filter style arguments
-    # FFmpeg subtitles filter uses backslashes in Windows. We escape the path correctly.
-    escaped_srt = str(validated_srt).replace("\\", "/").replace(":", "\\:")
-    
+    escaped_srt = _escape_ffmpeg_filter_path(validated_srt)
+
     style_def = "FontSize=20,PrimaryColour=&HFFFFFF,Outline=2"
     if style == "minimal":
         style_def = "FontSize=16,PrimaryColour=&HFFFFFF,Outline=0"
     elif style == "dramatic":
         style_def = "FontSize=24,PrimaryColour=&H00FFFF,Bold=1,Outline=3"
 
-    sub_filter = f"subtitles={escaped_srt}:force_style='{style_def}'"
+    sub_filter = f"subtitles=filename='{escaped_srt}':force_style='{style_def}'"
 
     cmd = [
         "ffmpeg", "-y", "-i", str(validated_vid),
         "-vf", sub_filter,
         "-c:a", "copy",
         "-c:v", "libx264", "-pix_fmt", "yuv420p",
-        str(validated_out)
+        str(validated_out),
     ]
 
     logger.info("add_subtitles_start", cmd=cmd)
     try:
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300)  # noqa: S603
     except subprocess.CalledProcessError as e:
         raise MCPVideoError(
             f"FFmpeg subtitle burn failed: {e.stderr}",
             ErrorCode.ASSEMBLY_FAILED,
-        )
+        ) from e
 
     props = get_video_properties(validated_out)
     return VideoResult(
@@ -240,6 +262,7 @@ async def add_subtitles(
         cost_credits=0.0,
     )
 
+
 async def resize_to_platform(
     input_path: str,
     platform: str = "instagram-reel",
@@ -250,7 +273,7 @@ async def resize_to_platform(
 
     Inputs:
         input_path: Source file path.
-        platform: Branded specifications (instagram-reel, youtube-shorts, tiktok, instagram-square, youtube).
+        platform: Target spec (instagram-reel, youtube-shorts, tiktok, instagram-square, youtube).
         output_path: Destination path.
 
     Returns:
@@ -278,17 +301,17 @@ async def resize_to_platform(
         "-vf", filter_str,
         "-c:v", "libx264", "-pix_fmt", "yuv420p",
         "-c:a", "aac",
-        str(validated_out)
+        str(validated_out),
     ]
 
     logger.info("resize_to_platform_start", cmd=cmd)
     try:
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300)  # noqa: S603
     except subprocess.CalledProcessError as e:
         raise MCPVideoError(
             f"FFmpeg resize failed: {e.stderr}",
             ErrorCode.ASSEMBLY_FAILED,
-        )
+        ) from e
 
     props = get_video_properties(validated_out)
     return VideoResult(

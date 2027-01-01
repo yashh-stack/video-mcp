@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import time
 import uuid
@@ -14,19 +15,21 @@ from video_mcp.tools.edit import add_subtitles, get_video_properties
 
 logger = structlog.get_logger()
 
+
 def _has_audio_stream(path: Path) -> bool:
     try:
         cmd = [
             "ffprobe", "-v", "error", "-select_streams", "a",
             "-show_entries", "stream=codec_name", "-of", "csv=p=0",
-            str(path)
+            str(path),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)  # noqa: S603
         return len(res.stdout.strip()) > 0
     except Exception:
         return False
 
-async def assemble_reel(
+
+async def assemble_reel(  # noqa: PLR0912, PLR0917
     clips: list[ClipSequence],
     voiceover_path: str,
     bgm_path: str | None = None,
@@ -52,7 +55,7 @@ async def assemble_reel(
     """
     start_time = time.monotonic()
     settings = get_settings()
-    
+
     # Validate main inputs
     validated_vo = validate_input_path(voiceover_path)
     validated_bgm = validate_input_path(bgm_path) if bgm_path else None
@@ -66,27 +69,26 @@ async def assemble_reel(
 
     # Get target dimensions
     tw, th = (1080, 1920) if aspect_ratio == "9:16" else (1920, 1080)
+    scale_filter = f"scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}"
 
     try:
         # STEP 1: Pre-process each clip (Trim, Resize, and guarantee Audio track)
         for i, clip in enumerate(clips):
             val_path = validate_input_path(clip.clip_path)
             temp_out = settings.work_dir / f"temp_{session_id}_{i}.mp4"
-            
+
             has_audio = _has_audio_stream(val_path)
-            
-            # Prepare ffmpeg command
-            # Crop to fit + trim
+
             if has_audio:
                 cmd = [
                     "ffmpeg", "-y",
                     "-ss", f"{clip.start_time:.3f}",
                     "-t", f"{clip.duration:.3f}",
                     "-i", str(val_path),
-                    "-vf", f"scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}",
+                    "-vf", scale_filter,
                     "-c:v", "libx264", "-pix_fmt", "yuv420p",
                     "-c:a", "aac",
-                    str(temp_out)
+                    str(temp_out),
                 ]
             else:
                 cmd = [
@@ -95,16 +97,16 @@ async def assemble_reel(
                     "-t", f"{clip.duration:.3f}",
                     "-i", str(val_path),
                     "-f", "lavfi", "-i", "anullsrc",
-                    "-vf", f"scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}",
+                    "-vf", scale_filter,
                     "-map", "0:v", "-map", "1:a",
                     "-c:v", "libx264", "-pix_fmt", "yuv420p",
                     "-c:a", "aac",
                     "-shortest",
-                    str(temp_out)
+                    str(temp_out),
                 ]
 
             logger.info("process_clip_before_concat", clip_index=i, cmd=cmd)
-            res = subprocess.run(cmd, capture_output=True, text=True)
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=300)  # noqa: S603
             if res.returncode != 0:
                 raise MCPVideoError(
                     f"Preprocessing failed for clip {i}: {res.stderr}",
@@ -114,25 +116,24 @@ async def assemble_reel(
 
         # STEP 2: Concat the aligned clips
         concat_out = settings.work_dir / f"concat_{session_id}.mp4"
-        
-        # Build concat command
+
         cmd_concat = ["ffmpeg", "-y"]
         for tc in temp_clips:
             cmd_concat += ["-i", str(tc)]
-            
+
         filter_str = "".join(f"[{i}:v][{i}:a]" for i in range(len(temp_clips)))
         filter_str += f"concat=n={len(temp_clips)}:v=1:a=1[v][a]"
-        
+
         cmd_concat += [
             "-filter_complex", filter_str,
             "-map", "[v]", "-map", "[a]",
             "-c:v", "libx264", "-pix_fmt", "yuv420p",
             "-c:a", "aac",
-            str(concat_out)
+            str(concat_out),
         ]
-        
+
         logger.info("concat_clips", cmd=cmd_concat)
-        res = subprocess.run(cmd_concat, capture_output=True, text=True)
+        res = subprocess.run(cmd_concat, capture_output=True, text=True, check=False, timeout=300)  # noqa: S603
         if res.returncode != 0:
             raise MCPVideoError(
                 f"Concat filter failed: {res.stderr}",
@@ -141,18 +142,22 @@ async def assemble_reel(
 
         # STEP 3: Replace original clip audio with Voiceover + background music mix
         audio_mixed_out = settings.work_dir / f"mixed_{session_id}.mp4"
-        
+
         if validated_bgm:
+            bgm_filter = (
+                f"[1:a]volume=1.0[vo];[2:a]volume={bgm_volume}[bg];"
+                "[vo][bg]amix=inputs=2:duration=first[aout]"
+            )
             cmd_audio = [
                 "ffmpeg", "-y",
                 "-i", str(concat_out),
                 "-i", str(validated_vo),
                 "-i", str(validated_bgm),
-                "-filter_complex", f"[1:a]volume=1.0[vo];[2:a]volume={bgm_volume}[bg];[vo][bg]amix=inputs=2:duration=first[aout]",
+                "-filter_complex", bgm_filter,
                 "-map", "0:v", "-map", "[aout]",
                 "-c:v", "copy",
                 "-c:a", "aac",
-                str(audio_mixed_out)
+                str(audio_mixed_out),
             ]
         else:
             cmd_audio = [
@@ -163,11 +168,11 @@ async def assemble_reel(
                 "-map", "0:v", "-map", "[aout]",
                 "-c:v", "copy",
                 "-c:a", "aac",
-                str(audio_mixed_out)
+                str(audio_mixed_out),
             ]
-            
+
         logger.info("mix_audio_to_concatenated_video", cmd=cmd_audio)
-        res = subprocess.run(cmd_audio, capture_output=True, text=True)
+        res = subprocess.run(cmd_audio, capture_output=True, text=True, check=False, timeout=300)  # noqa: S603
         if res.returncode != 0:
             raise MCPVideoError(
                 f"Audio mixing failed: {res.stderr}",
@@ -183,8 +188,6 @@ async def assemble_reel(
                 output_path=str(validated_out),
             )
         else:
-            # Copy output to final location
-            import shutil
             shutil.copy(audio_mixed_out, validated_out)
 
     finally:
@@ -196,7 +199,7 @@ async def assemble_reel(
 
     props = get_video_properties(validated_out)
     duration_ms = (time.monotonic() - start_time) * 1000
-    
+
     logger.info(
         "tool_success",
         tool_name="assemble_reel",

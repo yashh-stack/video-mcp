@@ -12,17 +12,19 @@ from video_mcp.providers.elevenlabs import get_audio_duration
 
 logger = structlog.get_logger()
 
+
 def _has_video_stream(path: Path) -> bool:
     try:
         cmd = [
             "ffprobe", "-v", "error", "-select_streams", "v",
             "-show_entries", "stream=codec_name", "-of", "csv=p=0",
-            str(path)
+            str(path),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)  # noqa: S603
         return len(res.stdout.strip()) > 0
     except Exception:
         return False
+
 
 async def normalize_audio(
     input_path: str,
@@ -42,19 +44,19 @@ async def normalize_audio(
     """
     start_time = time.monotonic()
     validated_in = validate_input_path(input_path)
-    
+
     # Check suffix to decide format
     suffix = validated_in.suffix
     validated_out = validate_output_path(output_path, suffix)
 
     is_video = _has_video_stream(validated_in)
-    
+
     # Construct FFmpeg command
     cmd = ["ffmpeg", "-y", "-i", str(validated_in)]
-    
+
     # Apply loudnorm filter
     cmd += ["-af", f"loudnorm=I={target_lufs}:TP=-1.5:LRA=11"]
-    
+
     if is_video:
         # Copy video codec without re-encoding, encode audio to aac
         cmd += ["-c:v", "copy", "-c:a", "aac", str(validated_out)]
@@ -64,17 +66,18 @@ async def normalize_audio(
         cmd += ["-c:a", codec, str(validated_out)]
 
     logger.info("audio_normalization_start", cmd=cmd)
-    
+
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300)  # noqa: S603
     except subprocess.CalledProcessError as e:
         raise MCPVideoError(
             f"FFmpeg audio normalization failed: {e.stderr}",
             ErrorCode.ASSEMBLY_FAILED,
-        )
+        ) from e
 
     duration_ms = (time.monotonic() - start_time) * 1000
-    
+    logger.info("audio_normalization_complete", duration_ms=duration_ms)
+
     # Query properties
     width, height = (1080, 1920) if is_video else (0, 0)
     return VideoResult(
@@ -88,9 +91,10 @@ async def normalize_audio(
         cost_credits=0.0,
     )
 
+
 async def extract_audio(
     video_path: str,
-    format: str = "mp3",
+    format: str = "mp3",  # noqa: A002
     output_path: str | None = None,
 ) -> AudioResult:
     """
@@ -117,12 +121,12 @@ async def extract_audio(
 
     logger.info("audio_extraction_start", cmd=cmd)
     try:
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300)  # noqa: S603
     except subprocess.CalledProcessError as e:
         raise MCPVideoError(
             f"FFmpeg audio extraction failed: {e.stderr}",
             ErrorCode.ASSEMBLY_FAILED,
-        )
+        ) from e
 
     return AudioResult(
         output_path=str(validated_out),
@@ -131,6 +135,7 @@ async def extract_audio(
         character_count=0,
         cost_credits=0.0,
     )
+
 
 async def mix_audio_tracks(
     tracks: list[dict[str, Any]],
@@ -156,7 +161,7 @@ async def mix_audio_tracks(
         validated_tracks.append({
             "path": p,
             "volume": float(t.get("volume", 1.0)),
-            "offset_seconds": float(t.get("offset_seconds", 0.0))
+            "offset_seconds": float(t.get("offset_seconds", 0.0)),
         })
 
     # Output defaults to MP3
@@ -172,7 +177,7 @@ async def mix_audio_tracks(
         vol = cast(float, t["volume"])
         offset = cast(float, t["offset_seconds"])
         delay_ms = int(offset * 1000)
-        
+
         # Apply delay if positive, then volume
         if delay_ms > 0:
             filter_inputs += f"[{i}:a]adelay={delay_ms}|{delay_ms},volume={vol}[a{i}];"
@@ -180,18 +185,24 @@ async def mix_audio_tracks(
             filter_inputs += f"[{i}:a]volume={vol}[a{i}];"
 
     mix_inputs = "".join(f"[a{i}]" for i in range(len(validated_tracks)))
-    filter_complex = f"{filter_inputs}{mix_inputs}amix=inputs={len(validated_tracks)}:duration=longest"
+    filter_complex = (
+        f"{filter_inputs}{mix_inputs}amix=inputs={len(validated_tracks)}:duration=longest"
+    )
 
-    cmd += ["-filter_complex", filter_complex, "-c:a", "libmp3lame", "-q:a", "2", str(validated_out)]
+    cmd += [
+        "-filter_complex", filter_complex,
+        "-c:a", "libmp3lame", "-q:a", "2",
+        str(validated_out),
+    ]
 
     logger.info("audio_mix_start", cmd=cmd)
     try:
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300)  # noqa: S603
     except subprocess.CalledProcessError as e:
         raise MCPVideoError(
             f"FFmpeg audio mixing failed: {e.stderr}",
             ErrorCode.ASSEMBLY_FAILED,
-        )
+        ) from e
 
     return AudioResult(
         output_path=str(validated_out),

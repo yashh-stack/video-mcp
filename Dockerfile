@@ -23,7 +23,11 @@ ENV PATH="/app/.venv/bin:$PATH" \
 COPY video_mcp/ ./video_mcp/
 COPY pyproject.toml ./
 
-RUN mkdir -p /tmp/video-mcp output assets refs
+RUN groupadd --system appuser && useradd --system --gid appuser --home-dir /app appuser \
+    && mkdir -p /tmp/video-mcp output assets refs \
+    && chown -R appuser:appuser /app /tmp/video-mcp output assets refs
+
+USER appuser
 
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \

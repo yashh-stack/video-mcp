@@ -1,9 +1,16 @@
+import hmac
+import os
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import structlog
+import uvicorn
 from fastmcp import FastMCP
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 from video_mcp.config import get_settings
 from video_mcp.models.results import (
@@ -16,8 +23,74 @@ from video_mcp.models.results import (
     VideoResult,
 )
 from video_mcp.models.schemas import ClipSequence, SceneRequest
+from video_mcp.tools.analyze import analyze_video as _analyze_video_impl
+from video_mcp.tools.analyze import video_quality_check as _video_quality_check_impl
+from video_mcp.tools.assemble import assemble_reel as _assemble_reel_impl
+from video_mcp.tools.audio import normalize_audio as _normalize_audio_impl
+from video_mcp.tools.character import create_character_profile as _create_character_profile_impl
+from video_mcp.tools.character import (
+    generate_scene_with_character as _generate_scene_with_character_impl,
+)
+from video_mcp.tools.discovery import search_tools as _search_tools_impl
+from video_mcp.tools.edit import add_subtitles as _add_subtitles_impl
+from video_mcp.tools.edit import resize_to_platform as _resize_to_platform_impl
+from video_mcp.tools.edit import trim_clip as _trim_clip_impl
+from video_mcp.tools.generate import batch_generate_scenes as _batch_generate_scenes_impl
+from video_mcp.tools.generate import check_generation_job as _check_generation_job_impl
+from video_mcp.tools.generate import create_reel_from_brief as _create_reel_from_brief_impl
+from video_mcp.tools.generate import generate_video_from_image as _generate_video_from_image_impl
+from video_mcp.tools.generate import generate_voiceover as _generate_voiceover_impl
 
 logger = structlog.get_logger()
+
+_LOCAL_ENVS = frozenset({"local", "dev", "development"})
+
+
+class BearerAuthMiddleware(BaseHTTPMiddleware):
+    """Enforce constant-time Bearer token auth on HTTP routes except GET /health."""
+
+    def __init__(self, app: Any, api_key: str) -> None:
+        super().__init__(app)
+        self._api_key = api_key
+
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if request.method == "GET" and request.url.path == "/health":
+            return await call_next(request)
+
+        auth_header = request.headers.get("authorization", "")
+        scheme, _, token = auth_header.partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            return JSONResponse(
+                {"error": "Unauthorized", "detail": "Missing or invalid Bearer token."},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        if not hmac.compare_digest(token.encode("utf-8"), self._api_key.encode("utf-8")):
+            return JSONResponse(
+                {"error": "Unauthorized", "detail": "Invalid API key."},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        return await call_next(request)
+
+
+def validate_server_bind(bind_host: str, api_key: str | None) -> None:
+    """Fail closed when binding to a wildcard host without VIDEO_MCP_API_KEY outside local dev."""
+    env = os.getenv("VIDEO_MCP_ENV", "").lower()
+    is_local_dev = env in _LOCAL_ENVS
+    normalized_host = bind_host.strip()
+    if normalized_host in {"0.0.0.0", "::"} and not api_key and not is_local_dev:
+        raise RuntimeError(
+            f"Refusing to bind to {normalized_host} without VIDEO_MCP_API_KEY "
+            "outside local development. Set VIDEO_MCP_API_KEY or run with VIDEO_MCP_ENV=local."
+        )
+
 
 # Initialize FastMCP Server
 mcp = FastMCP(
@@ -25,9 +98,11 @@ mcp = FastMCP(
     version="0.1.0",
 )
 
+
 @mcp.custom_route("/health", methods=["GET"])
-async def health_check(request: Request) -> JSONResponse:
+async def health_check(_request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok", "server": "video-mcp", "version": "0.1.0"})
+
 
 # Startup hook
 @mcp.resource("video-mcp://help")
@@ -37,6 +112,7 @@ def get_help() -> str:
         "Video-MCP is an AI-native video generation Model Context Protocol server.\n"
         "To get started, try calling create_reel_from_brief with a narrative script."
     )
+
 
 @mcp.resource("video-mcp://providers")
 def get_providers() -> str:
@@ -48,10 +124,12 @@ def get_providers() -> str:
     veo = "Configured" if settings.veo_api_key else "Missing"
     return f"Kling: {kling}\nElevenLabs: {el}\nHailuo: {hailuo}\nVeo: {veo}"
 
+
 @mcp.resource("video-mcp://credits")
 def get_credits() -> str:
     """Returns estimated credits statement."""
     return "Check provider balances by initializing provider wrappers."
+
 
 @mcp.prompt("create_reel_prompt")
 def create_reel_prompt(
@@ -67,9 +145,10 @@ def create_reel_prompt(
         f"Describe 6-8 visual scenes styled in {style} using [SCENE] or paragraph breaks."
     )
 
+
 # 1. create_reel_from_brief
 @mcp.tool()
-async def create_reel_from_brief(
+async def create_reel_from_brief(  # noqa: PLR0917
     script: str,
     style: str = "pixar",
     platform: str = "instagram",
@@ -80,12 +159,11 @@ async def create_reel_from_brief(
 ) -> ReelResult:
     """
     Generate a full captioned short-form video reel from a narration script.
-    
+
     This is the flagship orchestrator tool that handles voiceover generation,
     scene decomposition, parallel clip creation, timeline stitching, and captions.
     """
-    from video_mcp.tools.generate import create_reel_from_brief as _impl
-    return await _impl(
+    return await _create_reel_from_brief_impl(
         script=script,
         style=style,
         platform=platform,
@@ -95,9 +173,10 @@ async def create_reel_from_brief(
         output_path=output_path,
     )
 
+
 # 2. generate_video_from_image
 @mcp.tool()
-async def generate_video_from_image(
+async def generate_video_from_image(  # noqa: PLR0917
     image_path: str,
     motion_prompt: str,
     duration: int = 5,
@@ -107,8 +186,7 @@ async def generate_video_from_image(
     audio_prompt: str | None = None,
 ) -> VideoResult:
     """Generate a short video clip from an input image using Kling, Hailuo, or Veo."""
-    from video_mcp.tools.generate import generate_video_from_image as _impl
-    return await _impl(
+    return await _generate_video_from_image_impl(
         image_path=image_path,
         motion_prompt=motion_prompt,
         duration=duration,
@@ -117,6 +195,7 @@ async def generate_video_from_image(
         model=model,
         audio_prompt=audio_prompt,
     )
+
 
 # 3. generate_voiceover
 @mcp.tool()
@@ -127,13 +206,13 @@ async def generate_voiceover(
     output_path: str | None = None,
 ) -> AudioResult:
     """Generate professional Text-to-Speech audio voiceover using ElevenLabs."""
-    from video_mcp.tools.generate import generate_voiceover as _impl
-    return await _impl(
+    return await _generate_voiceover_impl(
         script=script,
         voice_id=voice_id,
         speed=speed,
         output_path=output_path,
     )
+
 
 # 4. batch_generate_scenes
 @mcp.tool()
@@ -143,16 +222,16 @@ async def batch_generate_scenes(
     max_concurrent: int = 4,
 ) -> BatchResult:
     """Submit and process multiple scene generation requests concurrently with rate limits."""
-    from video_mcp.tools.generate import batch_generate_scenes as _impl
-    return await _impl(
+    return await _batch_generate_scenes_impl(
         scenes=scenes,
         provider=provider,
         max_concurrent=max_concurrent,
     )
 
+
 # 5. assemble_reel
 @mcp.tool()
-async def assemble_reel(
+async def assemble_reel(  # noqa: PLR0917
     clips: list[ClipSequence],
     voiceover_path: str,
     bgm_path: str | None = None,
@@ -162,8 +241,7 @@ async def assemble_reel(
     add_captions: bool = True,
 ) -> VideoResult:
     """Concatenate video clips, mix audio tracks, and burn-in subtitle captions."""
-    from video_mcp.tools.assemble import assemble_reel as _impl
-    return await _impl(
+    return await _assemble_reel_impl(
         clips=clips,
         voiceover_path=voiceover_path,
         bgm_path=bgm_path,
@@ -173,9 +251,10 @@ async def assemble_reel(
         add_captions=add_captions,
     )
 
+
 # 6. generate_scene_with_character
 @mcp.tool()
-async def generate_scene_with_character(
+async def generate_scene_with_character(  # noqa: PLR0917
     character_name: str,
     scene_description: str,
     camera: str = "medium close-up",
@@ -185,8 +264,7 @@ async def generate_scene_with_character(
     aspect_ratio: str = "9:16",
 ) -> VideoResult:
     """Create a video clip enforcing consistent facial features from a character profile."""
-    from video_mcp.tools.character import generate_scene_with_character as _impl
-    return await _impl(
+    return await _generate_scene_with_character_impl(
         character_name=character_name,
         scene_description=scene_description,
         camera=camera,
@@ -196,6 +274,7 @@ async def generate_scene_with_character(
         aspect_ratio=aspect_ratio,
     )
 
+
 # 7. create_character_profile
 @mcp.tool()
 async def create_character_profile(
@@ -204,12 +283,12 @@ async def create_character_profile(
     style: str = "pixar",
 ) -> CharacterProfile:
     """Register character styling prompts and references for facial lock consistency."""
-    from video_mcp.tools.character import create_character_profile as _impl
-    return await _impl(
+    return await _create_character_profile_impl(
         reference_images=reference_images,
         character_name=character_name,
         style=style,
     )
+
 
 # 8. trim_clip
 @mcp.tool()
@@ -221,14 +300,14 @@ async def trim_clip(
     output_path: str | None = None,
 ) -> VideoResult:
     """Trim video timeline between start and duration specifications."""
-    from video_mcp.tools.edit import trim_clip as _impl
-    return await _impl(
+    return await _trim_clip_impl(
         input_path=input_path,
         start_time=start_time,
         duration=duration,
         end_time=end_time,
         output_path=output_path,
     )
+
 
 # 9. add_subtitles
 @mcp.tool()
@@ -239,13 +318,13 @@ async def add_subtitles(
     output_path: str | None = None,
 ) -> VideoResult:
     """Burn caption subtitles (.srt) directly into the video pixels (hardsub)."""
-    from video_mcp.tools.edit import add_subtitles as _impl
-    return await _impl(
+    return await _add_subtitles_impl(
         video_path=video_path,
         srt_path=srt_path,
         style=style,
         output_path=output_path,
     )
+
 
 # 10. resize_to_platform
 @mcp.tool()
@@ -255,12 +334,12 @@ async def resize_to_platform(
     output_path: str | None = None,
 ) -> VideoResult:
     """Resize, center-crop, or pad a video container for Instagram, TikTok, or YouTube."""
-    from video_mcp.tools.edit import resize_to_platform as _impl
-    return await _impl(
+    return await _resize_to_platform_impl(
         input_path=input_path,
         platform=platform,
         output_path=output_path,
     )
+
 
 # 11. normalize_audio
 @mcp.tool()
@@ -270,68 +349,68 @@ async def normalize_audio(
     output_path: str | None = None,
 ) -> VideoResult:
     """Normalize video or audio loudness using loudnorm EBU standards (-14 LUFS)."""
-    from video_mcp.tools.audio import normalize_audio as _impl
-    return await _impl(
+    return await _normalize_audio_impl(
         input_path=input_path,
         target_lufs=target_lufs,
         output_path=output_path,
     )
 
+
 # 12. video_quality_check
 @mcp.tool()
 async def video_quality_check(video_path: str) -> dict[str, Any]:
-    """Validate video parameters against social upload recommendations (e.g. resolution, bitrate)."""
-    from video_mcp.tools.analyze import video_quality_check as _impl
-    return await _impl(video_path=video_path)
+    """Validate video parameters against social upload recommendations (resolution, bitrate)."""
+    return await _video_quality_check_impl(video_path=video_path)
+
 
 # 13. analyze_video
 @mcp.tool()
 async def analyze_video(video_path: str) -> AnalysisResult:
     """Detect scene cuts, estimate storyboard keyframes, and output visual analysis."""
-    from video_mcp.tools.analyze import analyze_video as _impl
-    return await _impl(video_path=video_path)
+    return await _analyze_video_impl(video_path=video_path)
+
 
 # 14. check_generation_job
 @mcp.tool()
 async def check_generation_job(job_id: str) -> JobStatus:
     """Get the current progress percent and state of a background job."""
-    from video_mcp.tools.generate import check_generation_job as _impl
-    return await _impl(job_id=job_id)
+    return await _check_generation_job_impl(job_id=job_id)
+
 
 # 15. search_tools
 @mcp.tool()
 async def search_tools(query: str) -> dict[str, Any]:
     """Search for matching tools inside the video-mcp tool registry."""
-    from video_mcp.tools.discovery import search_tools as _impl
-    return await _impl(query=query)
+    return await _search_tools_impl(query=query)
+
+
+def create_http_app(api_key: str | None = None) -> Starlette:
+    """Create the streamable-http Starlette app with Bearer auth when a key is configured."""
+    resolved_key = api_key if api_key is not None else os.getenv("VIDEO_MCP_API_KEY")
+    middleware: list[Middleware] = []
+    if resolved_key:
+        middleware.append(Middleware(BearerAuthMiddleware, api_key=resolved_key))
+    return mcp.http_app(transport="streamable-http", middleware=middleware)
+
 
 def main() -> None:
-    import os
     settings = get_settings()
     bind_host = os.getenv("BIND_HOST", "127.0.0.1")
     port = int(os.getenv("PORT", "8000"))
-    mcp_api_key = os.getenv("MCP_API_KEY")
-    is_cloud_run = bool(os.getenv("K_SERVICE"))
+    api_key = os.getenv("VIDEO_MCP_API_KEY") or settings.video_mcp_api_key
 
-    if bind_host == "0.0.0.0" and not mcp_api_key and not is_cloud_run:
-        logger.warning(
-            "security_warning_public_bind",
-            message="Server is binding to 0.0.0.0 without MCP_API_KEY authentication outside Cloud Run.",
-            bind_host=bind_host,
-            port=port,
-        )
+    validate_server_bind(bind_host, api_key)
 
     logger.info(
         "mcp_server_starting",
         work_dir=str(settings.work_dir),
         host=bind_host,
         port=port,
+        auth_enabled=bool(api_key),
     )
-    mcp.run(
-        transport="streamable-http",
-        host=bind_host,
-        port=port,
-    )
+    app = create_http_app(api_key=api_key)
+    uvicorn.run(app, host=bind_host, port=port)
+
 
 if __name__ == "__main__":
     main()

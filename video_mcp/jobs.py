@@ -1,5 +1,6 @@
 import asyncio
 import uuid
+from functools import lru_cache
 from typing import Any, Optional
 
 from video_mcp.models.results import JobStatus
@@ -100,10 +101,6 @@ class JobManager:
                 jobs = [j for j in jobs if j.status == status_filter]
             return jobs
 
-_job_manager: JobManager | None = None
-
+@lru_cache(maxsize=1)
 def get_job_manager() -> JobManager:
-    global _job_manager
-    if _job_manager is None:
-        _job_manager = JobManager()
-    return _job_manager
+    return JobManager()

@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import re
 from typing import Any
 
@@ -7,13 +8,17 @@ from typing import Any
 TOOLS_REGISTRY: list[dict[str, Any]] = [
     {
         "name": "create_reel_from_brief",
-        "description": "Orchestrates full production from script brief to a captioned vertical reel.",
+        "description": (
+            "Orchestrates full production from script brief to a captioned vertical reel."
+        ),
         "category": "orchestration",
         "tags": ["reel", "script", "generate", "full-pipeline", "flagship", "brief"],
     },
     {
         "name": "generate_video_from_image",
-        "description": "Creates a short motion video from a reference image using Kling, Hailuo, or Veo.",
+        "description": (
+            "Creates a short motion video from a reference image using Kling, Hailuo, or Veo."
+        ),
         "category": "generation",
         "tags": ["video", "image", "kling", "hailuo", "veo", "generate", "motion"],
     },
@@ -31,13 +36,19 @@ TOOLS_REGISTRY: list[dict[str, Any]] = [
     },
     {
         "name": "assemble_reel",
-        "description": "Concatenates individual scenes, mixes voiceover and background music, and burns captions.",
+        "description": (
+            "Concatenates individual scenes, mixes voiceover and background music, "
+            "and burns captions."
+        ),
         "category": "assembly",
         "tags": ["assemble", "concat", "captions", "audio", "reel", "mix", "music"],
     },
     {
         "name": "generate_scene_with_character",
-        "description": "Generates a scene using a reference image and character descriptor to lock face features.",
+        "description": (
+            "Generates a scene using a reference image and character descriptor "
+            "to lock face features."
+        ),
         "category": "character",
         "tags": ["character", "face", "consistency", "scene", "generate", "lock"],
     },
@@ -61,19 +72,26 @@ TOOLS_REGISTRY: list[dict[str, Any]] = [
     },
     {
         "name": "resize_to_platform",
-        "description": "Resizes, crops, or pads video for platforms like Instagram Reels, TikTok, and YouTube.",
+        "description": (
+            "Resizes, crops, or pads video for platforms like Instagram Reels, TikTok, "
+            "and YouTube."
+        ),
         "category": "editing",
         "tags": ["resize", "crop", "instagram", "tiktok", "youtube", "platform", "format"],
     },
     {
         "name": "normalize_audio",
-        "description": "Normalizes video or audio file track loudness to streaming standards (-14 LUFS).",
+        "description": (
+            "Normalizes video or audio file track loudness to streaming standards (-14 LUFS)."
+        ),
         "category": "audio",
         "tags": ["audio", "normalize", "lufs", "loudness", "streaming", "volume"],
     },
     {
         "name": "video_quality_check",
-        "description": "Validates resolution, bitrate, audio presence, and duration against reel standards.",
+        "description": (
+            "Validates resolution, bitrate, audio presence, and duration against reel standards."
+        ),
         "category": "analysis",
         "tags": ["quality", "validate", "resolution", "bitrate", "check", "inspect"],
     },

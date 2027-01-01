@@ -26,7 +26,13 @@ class BaseProvider(abc.ABC):
         """Returns the remaining credit balance or quota."""
         pass
 
-    def log_call(self, method: str, duration_ms: float, cost_credits: float = 0.0, **kwargs: Any) -> None:
+    def log_call(
+        self,
+        method: str,
+        duration_ms: float,
+        cost_credits: float = 0.0,
+        **kwargs: Any,
+    ) -> None:
         """Log structured performance metrics for each API call."""
         logger.info(
             "provider_call",
@@ -34,5 +40,5 @@ class BaseProvider(abc.ABC):
             method=method,
             duration_ms=duration_ms,
             cost_credits=cost_credits,
-            **kwargs
+            **kwargs,
         )

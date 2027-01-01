@@ -1,25 +1,33 @@
+import asyncio
 import base64
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import structlog
-from tenacity import retry, retry_if_result, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from video_mcp.config import get_settings
 from video_mcp.errors import ErrorCode, MCPVideoError, raise_provider_error
-from video_mcp.guardrails import validate_output_path
+from video_mcp.guardrails import validate_input_path, validate_output_path
 from video_mcp.models.results import VideoResult
 from video_mcp.providers.base import BaseProvider
 
 logger = structlog.get_logger()
 
-def _is_server_or_rate_limit_error(exception: Exception) -> bool:
-    """Helper to check if exception is a recoverable HTTP error."""
+
+def _is_server_or_rate_limit_error(exception: BaseException) -> bool:
+    """Return True if exception is a recoverable HTTP 429/5xx or network error."""
+    if isinstance(exception, MCPVideoError):
+        return exception.status_code is not None and (
+            exception.status_code == 429 or exception.status_code >= 500
+        )
     if isinstance(exception, httpx.HTTPStatusError):
-        return exception.response.status_code in {429} or exception.response.status_code >= 500
+        return exception.response.status_code == 429 or exception.response.status_code >= 500
     return isinstance(exception, httpx.RequestError)
+
 
 class KlingProvider(BaseProvider):
     def __init__(self, api_key: str | None = None, model: str = "kling-v1-5") -> None:
@@ -45,7 +53,7 @@ class KlingProvider(BaseProvider):
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
-        retry=retry_if_result(_is_server_or_rate_limit_error),
+        retry=retry_if_exception(_is_server_or_rate_limit_error),
         reraise=True,
     )
     async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
@@ -54,14 +62,14 @@ class KlingProvider(BaseProvider):
         async with httpx.AsyncClient(timeout=30.0) as client:
             url = f"{self.base_url.rstrip('/')}/{path.lstrip('/')}"
             response = await client.request(method, url, headers=headers, **kwargs)
-            
+
             # Map errors
             if response.status_code >= 400:
                 raise_provider_error("kling", response.status_code, response.text)
-                
+
             return response
 
-    async def submit_image_to_video(
+    async def submit_image_to_video(  # noqa: PLR0917
         self,
         image_path: Path,
         prompt: str,
@@ -72,10 +80,10 @@ class KlingProvider(BaseProvider):
     ) -> str:
         """Submits an image-to-video generation job."""
         start_time = time.monotonic()
-        
+
         # Read and encode image to base64
         try:
-            with open(image_path, "rb") as f:
+            with image_path.open("rb") as f:
                 img_data = f.read()
                 img_b64 = base64.b64encode(img_data).decode("utf-8")
         except Exception as e:
@@ -83,7 +91,7 @@ class KlingProvider(BaseProvider):
                 f"Failed to read image file for Kling upload: {e}",
                 ErrorCode.INVALID_INPUT,
                 provider="kling",
-            )
+            ) from e
 
         # Map model name
         mapped_model = {
@@ -105,7 +113,7 @@ class KlingProvider(BaseProvider):
         response = await self._request("POST", "/videos/image2video", json=payload)
         res_json = response.json()
         job_id = res_json.get("data", {}).get("task_id") or res_json.get("task_id")
-        
+
         if not job_id:
             raise MCPVideoError(
                 f"Kling API response missing task_id: {res_json}",
@@ -135,7 +143,7 @@ class KlingProvider(BaseProvider):
         response = await self._request("POST", "/videos/text2video", json=payload)
         res_json = response.json()
         job_id = res_json.get("data", {}).get("task_id") or res_json.get("task_id")
-        
+
         if not job_id:
             raise MCPVideoError(
                 f"Kling API response missing task_id: {res_json}",
@@ -160,15 +168,18 @@ class KlingProvider(BaseProvider):
                 return dict(task) if isinstance(task, dict) else {}
             if status == "failed":
                 task_dict = dict(task) if isinstance(task, dict) else {}
-                err_msg = task_dict.get("task_status_msg") or task_dict.get("error_message") or "Unknown error"
+                err_msg = (
+                    task_dict.get("task_status_msg")
+                    or task_dict.get("error_message")
+                    or "Unknown error"
+                )
                 raise MCPVideoError(
                     f"Kling generation job failed: {err_msg}",
                     ErrorCode.PROVIDER_ERROR,
                     provider="kling",
                 )
 
-            await httpx.AsyncClient().get("https://httpbin.org/delay/0") # Yield control
-            time.sleep(interval)
+            await asyncio.sleep(interval)
 
         raise MCPVideoError(
             f"Kling job {job_id} timed out after {timeout} seconds",
@@ -177,22 +188,48 @@ class KlingProvider(BaseProvider):
         )
 
     async def download_video(self, url: str, output_path: Path) -> Path:
-        """Downloads video and verifies file headers and structure."""
+        """Downloads video over HTTPS with streaming and size-cap enforcement."""
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise MCPVideoError(
+                f"Refusing to download video from non-HTTPS or invalid URL: {url}",
+                ErrorCode.INVALID_INPUT,
+                provider="kling",
+            )
+
+        settings = get_settings()
+        max_bytes = settings.max_file_size_mb * 1024 * 1024
         start_time = time.monotonic()
-        async with httpx.AsyncClient() as client:
-            # Kling video URLs are public S3/OSS URLs
-            response = await client.get(url, timeout=60.0)
+        bytes_written = 0
+
+        async with (
+            httpx.AsyncClient() as client,
+            client.stream("GET", url, timeout=60.0) as response,
+        ):
             if response.status_code >= 400:
                 raise MCPVideoError(
                     f"Failed to download video from {url}: status {response.status_code}",
                     ErrorCode.PROVIDER_ERROR,
                     provider="kling",
+                    status_code=response.status_code,
                 )
 
-            # Ensure valid directory
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(output_path, "wb") as f:
-                f.write(response.content)
+            try:
+                with output_path.open("wb") as f:
+                    async for chunk in response.aiter_bytes():
+                        bytes_written += len(chunk)
+                        if bytes_written > max_bytes:
+                            raise MCPVideoError(
+                                f"Downloaded video exceeds max size limit "
+                                f"({settings.max_file_size_mb} MB).",
+                                ErrorCode.PROVIDER_ERROR,
+                                provider="kling",
+                            )
+                        f.write(chunk)
+            except Exception:
+                output_path.unlink(missing_ok=True)
+                raise
 
         # Verification checks
         if output_path.stat().st_size < 1024:
@@ -203,7 +240,7 @@ class KlingProvider(BaseProvider):
                 provider="kling",
             )
 
-        with open(output_path, "rb") as f:
+        with output_path.open("rb") as f:
             header = f.read(12)
         if b"ftyp" not in header:
             output_path.unlink(missing_ok=True)
@@ -219,9 +256,6 @@ class KlingProvider(BaseProvider):
 
     async def generate_video(self, request: Any) -> VideoResult:
         """Implements BaseProvider interface for image-to-video."""
-        # This translates a request object to the specific flow
-        from video_mcp.guardrails import validate_input_path
-        
         image_path = validate_input_path(request.image_path)
         output_path = validate_output_path(None, ".mp4")
 
@@ -249,10 +283,9 @@ class KlingProvider(BaseProvider):
         await self.download_video(video_url, output_path)
 
         # Credit estimation
-        credits = 10.0 if request.duration <= 5 else 20.0
+        cost_credits = 10.0 if request.duration <= 5 else 20.0
 
         # Build output result
-        # Standard values for generated video
         width, height = (1080, 1920) if request.aspect_ratio == "9:16" else (1920, 1080)
         return VideoResult(
             output_path=str(output_path),
@@ -262,13 +295,12 @@ class KlingProvider(BaseProvider):
             fps=30,
             file_size_mb=round(output_path.stat().st_size / (1024 * 1024), 2),
             provider_used="kling",
-            cost_credits=credits,
+            cost_credits=cost_credits,
         )
 
     async def health_check(self) -> bool:
         """Call account quota check as a health check."""
         try:
-            # Placeholder or real Kling health check endpoint
             await self._request("GET", "/account/quota")
             return True
         except Exception:
