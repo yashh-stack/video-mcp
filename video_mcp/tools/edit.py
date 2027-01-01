@@ -12,11 +12,17 @@ logger = structlog.get_logger()
 
 
 def _escape_ffmpeg_filter_path(path: Path) -> str:
-    """Escape a filesystem path for safe interpolation inside a quoted FFmpeg filter value."""
+    """Escape a filesystem path for safe interpolation inside FFmpeg single quotes.
+
+    In FFmpeg's ``av_get_token()`` parser, backslash is literal inside single
+    quotes and ``'`` closes the quoted segment. Escape literal apostrophes as
+    ``'\\''`` (close quote, escaped quote, reopen quote), normalize ``\\`` to
+    ``/``, and escape filtergraph/option delimiters.
+    """
     escaped = str(path).replace("\\", "/")
-    for char in ("\\", ":", "'", ",", ";", "[", "]"):
+    for char in (":", ",", ";", "[", "]"):
         escaped = escaped.replace(char, f"\\{char}")
-    return escaped
+    return escaped.replace("'", r"'\''")
 
 
 def get_video_properties(path: Path) -> dict[str, Any]:

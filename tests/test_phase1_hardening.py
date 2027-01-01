@@ -68,16 +68,49 @@ def test_bearer_auth_health_open_and_mcp_protected() -> None:
     assert authorized.status_code != 401
 
 
+@pytest.mark.asyncio
+async def test_bearer_auth_non_ascii_header_returns_401() -> None:
+    app = create_http_app(api_key="super-secret-token")
+    messages: list[dict[str, object]] = []
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, object]) -> None:
+        messages.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "query_string": b"",
+        "headers": [(b"authorization", b"Bearer \xe9")],
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 8000),
+    }
+
+    await app(scope, receive, send)
+    start_msg = next(m for m in messages if m["type"] == "http.response.start")
+    assert start_msg["status"] == 401
+
+
 def test_validate_server_bind_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VIDEO_MCP_ENV", raising=False)
-    with pytest.raises(RuntimeError, match="VIDEO_MCP_API_KEY"):
-        validate_server_bind("0.0.0.0", None)
+    for host in ("0.0.0.0", "::", " 0.0.0.0 ", " :: "):
+        with pytest.raises(RuntimeError, match="VIDEO_MCP_API_KEY"):
+            validate_server_bind(host, None)
 
     validate_server_bind("0.0.0.0", "valid-key")
+    validate_server_bind("::", "valid-key")
     validate_server_bind("127.0.0.1", None)
 
     monkeypatch.setenv("VIDEO_MCP_ENV", "local")
     validate_server_bind("0.0.0.0", None)
+    validate_server_bind("::", None)
 
 
 # ── Kling Provider Tests ─────────────────────────────────────────────────────
@@ -289,15 +322,55 @@ def test_character_profile_path_sanitizes_traversal(tmp_path: Path) -> None:
         assert exc_info.value.code == ErrorCode.INVALID_INPUT
 
 
+def _sim_av_get_token(text: str, term: str = "[],;:") -> tuple[str, str]:
+    """Minimal simulation of FFmpeg libavutil/avstring.c av_get_token()."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 1
+            if i < n:
+                out.append(text[i])
+        elif c == "'":
+            i += 1
+            while i < n and text[i] != "'":
+                out.append(text[i])
+                i += 1
+        elif c in term:
+            return "".join(out), text[i:]
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out), ""
+
+
 def test_ffmpeg_filter_path_escapes_special_chars() -> None:
     tricky = Path(r"/tmp/sub:title's,file;[1].srt")
     escaped = _escape_ffmpeg_filter_path(tricky)
     assert r"\:" in escaped
-    assert r"\'" in escaped
+    assert r"'\''" in escaped
     assert r"\," in escaped
     assert r"\;" in escaped
     assert r"\[" in escaped
     assert r"\]" in escaped
+
+    # Verify FFmpeg av_get_token() keeps the entire quoted filename as one token
+    token, remainder = _sim_av_get_token(f"'{escaped}':force_style='x'")
+    assert remainder == ":force_style='x'"
+    assert "'" in token
+
+
+def test_ffmpeg_filter_path_blocks_quote_injection() -> None:
+    payload = Path("/tmp/x':evil=1,drawtext=text='hi.srt")
+    escaped = _escape_ffmpeg_filter_path(payload)
+    # Every apostrophe in the input must be encoded as '\'' (close, \', reopen)
+    assert escaped.count(r"'\''") == 2
+    token, remainder = _sim_av_get_token(f"'{escaped}':force_style='FontSize=20'")
+    assert remainder == ":force_style='FontSize=20'"
+    assert "drawtext" in token
+    assert "evil=1" in token
 
 
 def test_add_subtitles_quotes_filename_and_sets_timeout(tmp_path: Path) -> None:
@@ -324,10 +397,13 @@ def test_add_subtitles_quotes_filename_and_sets_timeout(tmp_path: Path) -> None:
     vf_idx = cmd.index("-vf")
     vf_value = cmd[vf_idx + 1]
     assert vf_value.startswith("subtitles=filename='")
-    assert r"\'" in vf_value
+    assert r"'\''" in vf_value
     assert r"\," in vf_value
     assert r"\;" in vf_value
     assert r"\:" in vf_value
     assert r"\[" in vf_value
     assert r"\]" in vf_value
+    filename_part = vf_value.removeprefix("subtitles=filename=")
+    _token, remainder = _sim_av_get_token(filename_part)
+    assert remainder.startswith(":force_style='")
     assert mock_run.call_args.kwargs.get("timeout") == 300

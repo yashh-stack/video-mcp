@@ -70,7 +70,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
-        if not hmac.compare_digest(token, self._api_key):
+        if not hmac.compare_digest(token.encode("utf-8"), self._api_key.encode("utf-8")):
             return JSONResponse(
                 {"error": "Unauthorized", "detail": "Invalid API key."},
                 status_code=401,
@@ -81,13 +81,14 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 
 
 def validate_server_bind(bind_host: str, api_key: str | None) -> None:
-    """Fail closed when binding to 0.0.0.0 without VIDEO_MCP_API_KEY outside local dev."""
+    """Fail closed when binding to a wildcard host without VIDEO_MCP_API_KEY outside local dev."""
     env = os.getenv("VIDEO_MCP_ENV", "").lower()
     is_local_dev = env in _LOCAL_ENVS
-    if bind_host == "0.0.0.0" and not api_key and not is_local_dev:
+    normalized_host = bind_host.strip()
+    if normalized_host in {"0.0.0.0", "::"} and not api_key and not is_local_dev:
         raise RuntimeError(
-            "Refusing to bind to 0.0.0.0 without VIDEO_MCP_API_KEY outside local development. "
-            "Set VIDEO_MCP_API_KEY or run with VIDEO_MCP_ENV=local."
+            f"Refusing to bind to {normalized_host} without VIDEO_MCP_API_KEY "
+            "outside local development. Set VIDEO_MCP_API_KEY or run with VIDEO_MCP_ENV=local."
         )
 
 
