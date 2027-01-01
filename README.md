@@ -71,7 +71,7 @@ docker run -d \
   -e KLING_API_KEY="your-key" \
   -e ELEVENLABS_API_KEY="your-key" \
   -v /local/workdir:/tmp/video-mcp \
-  ghcr.io/yashsh101/video-mcp:latest
+  ghcr.io/yashh-stack/video-mcp:latest
 ```
 
 ---

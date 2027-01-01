@@ -1,10 +1,21 @@
 import asyncio
+import json
+import shutil
+import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any, cast
 
 import structlog
 
+from video_mcp.cache import (
+    cache_video,
+    cache_voiceover,
+    get_cached_video,
+    get_cached_voiceover,
+)
+from video_mcp.config import get_settings
 from video_mcp.errors import ErrorCode, MCPVideoError
 from video_mcp.guardrails import (
     sanitize_prompt,
@@ -14,12 +25,14 @@ from video_mcp.guardrails import (
     validate_output_path,
 )
 from video_mcp.jobs import get_job_manager
-from video_mcp.models.results import AudioResult, BatchResult, JobStatus, VideoResult, ReelResult
+from video_mcp.models.results import AudioResult, BatchResult, JobStatus, ReelResult, VideoResult
 from video_mcp.models.schemas import ClipSequence, GenerationRequest, SceneRequest
 from video_mcp.providers.elevenlabs import ElevenLabsProvider
 from video_mcp.providers.hailuo import HailuoProvider
 from video_mcp.providers.kling import KlingProvider
 from video_mcp.providers.veo import VeoProvider
+from video_mcp.tools.analyze import analyze_video, video_quality_check
+from video_mcp.tools.assemble import assemble_reel
 
 logger = structlog.get_logger()
 
@@ -36,7 +49,7 @@ def _get_provider(provider_name: str) -> Any:
         ErrorCode.INVALID_INPUT,
     )
 
-async def generate_video_from_image(
+async def generate_video_from_image(  # noqa: PLR0917
     image_path: str,
     motion_prompt: str,
     duration: int = 5,
@@ -61,7 +74,7 @@ async def generate_video_from_image(
         VideoResult containing output file path, dimensions, size, and credit costs.
     """
     start_time = time.monotonic()
-    
+
     # Run guardrails
     validated_img = validate_input_path(image_path)
     validate_aspect_ratio(aspect_ratio)
@@ -75,10 +88,6 @@ async def generate_video_from_image(
         image_path=str(validated_img),
         duration=duration,
     )
-
-    # Check cache
-    from video_mcp.cache import get_cached_video, cache_video
-    import shutil
 
     cached_res, cached_file = get_cached_video(
         image_path=str(validated_img),
@@ -171,10 +180,6 @@ async def generate_video_from_text(
         prompt=clean_prompt,
     )
 
-    # Check cache
-    from video_mcp.cache import get_cached_video, cache_video
-    import shutil
-
     cached_res, cached_file = get_cached_video(
         image_path=None,
         motion_prompt=clean_prompt,
@@ -185,11 +190,10 @@ async def generate_video_from_text(
         audio_prompt=None,
     )
     if cached_res and cached_file and cached_file.exists():
-        from video_mcp.guardrails import validate_output_path
         target_path = validate_output_path(None, ".mp4")
         shutil.copy(cached_file, target_path)
         cached_res.output_path = str(target_path)
-        
+
         duration_ms = (time.monotonic() - start_time) * 1000
         logger.info(
             "tool_success",
@@ -216,7 +220,7 @@ async def generate_video_from_text(
         style=style,
     )
     task_data = await prov_client.poll_job(job_id)
-    
+
     video_url = task_data.get("video_url") or task_data.get("video", {}).get("url")
     if not video_url:
         raise MCPVideoError(
@@ -225,7 +229,6 @@ async def generate_video_from_text(
             provider=provider,
         )
 
-    from video_mcp.guardrails import validate_output_path
     output_path = validate_output_path(None, ".mp4")
     await prov_client.download_video(video_url, output_path)
 
@@ -282,7 +285,6 @@ async def batch_generate_scenes(
     logger.info("tool_call", tool_name="batch_generate_scenes", scene_count=len(scenes))
 
     sem = asyncio.Semaphore(max_concurrent)
-    results: list[VideoResult] = []
     failed_scenes: list[int] = []
 
     async def _generate_scene_task(scene: SceneRequest) -> VideoResult | None:
@@ -309,7 +311,7 @@ async def batch_generate_scenes(
 
     tasks = [_generate_scene_task(s) for s in scenes]
     completed = await asyncio.gather(*tasks)
-    
+
     successful_results = [r for r in completed if r is not None]
     total_cost = sum(r.cost_credits for r in successful_results if r.cost_credits is not None)
     total_duration = sum(r.duration_seconds for r in successful_results)
@@ -329,6 +331,7 @@ async def batch_generate_scenes(
         failed_scenes=failed_scenes,
         total_duration_seconds=float(total_duration),
     )
+
 
 async def generate_voiceover(
     script: str,
@@ -350,13 +353,8 @@ async def generate_voiceover(
     """
     logger.info("tool_call", tool_name="generate_voiceover", char_count=len(script))
 
-    # Check cache
-    from video_mcp.cache import get_cached_voiceover, cache_voiceover
-    import shutil
-
     cached_res, cached_file = get_cached_voiceover(script=script, voice_id=voice_id, speed=speed)
     if cached_res and cached_file and cached_file.exists():
-        from video_mcp.guardrails import validate_output_path
         target_path = validate_output_path(output_path, ".mp3")
         shutil.copy(cached_file, target_path)
         cached_res.output_path = str(target_path)
@@ -374,6 +372,7 @@ async def generate_voiceover(
     cache_voiceover(script=script, voice_id=voice_id, speed=speed, result=result)
     return result
 
+
 async def check_generation_job(job_id: str) -> JobStatus:
     """
     Query the status and progress of an active background generation job.
@@ -387,7 +386,8 @@ async def check_generation_job(job_id: str) -> JobStatus:
     manager = get_job_manager()
     return await manager.status(job_id)
 
-async def create_reel_from_brief(
+
+async def create_reel_from_brief(  # noqa: PLR0917
     script: str,
     style: str = "pixar",
     platform: str = "instagram",
@@ -411,16 +411,16 @@ async def create_reel_from_brief(
     Returns:
         ReelResult detailing output file path, duration, cost, and storyboard metadata.
     """
-    import uuid
-
-    from video_mcp.config import get_settings
-    from video_mcp.tools.analyze import analyze_video, video_quality_check
-    from video_mcp.tools.assemble import assemble_reel
-    from video_mcp.tools.character import load_character_profile
+    # Deferred import breaks circular dependency: character.py imports generate_video_from_image.
+    from video_mcp.tools.character import (  # noqa: PLC0415
+        _get_profile_path,
+        load_character_profile,
+    )
 
     start_time = time.monotonic()
     settings = get_settings()
     session_id = uuid.uuid4().hex
+    ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
 
     # 1. Parse Script into Scenes
     scenes_text = [s.strip() for s in script.split("\n\n") if s.strip()]
@@ -444,11 +444,15 @@ async def create_reel_from_brief(
     # 3. Create placeholder image if no character profile
     default_img = settings.work_dir / "default_scene_input.png"
     if not default_img.exists():
-        import subprocess
-        subprocess.run([
-            "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=1080x1920:d=1",
-            "-vframes", "1", str(default_img)
-        ], capture_output=True)
+        subprocess.run(  # noqa: S603
+            [
+                ffmpeg_bin, "-y", "-f", "lavfi", "-i", "color=c=black:s=1080x1920:d=1",
+                "-vframes", "1", str(default_img),
+            ],
+            capture_output=True,
+            check=True,
+            timeout=120,
+        )
 
     # 4. Load character descriptor if character lock requested
     char_desc = ""
@@ -457,11 +461,9 @@ async def create_reel_from_brief(
         try:
             profile = await load_character_profile(character_name)
             char_desc = f"{profile.prompt_descriptor}, "
-            # Find stored references in character profile
-            profile_path = settings.work_dir / "characters" / f"{character_name.lower().replace(' ', '_')}.json"
+            profile_path = _get_profile_path(character_name)
             if profile_path.exists():
-                with open(profile_path, encoding="utf-8") as f:
-                    import json
+                with profile_path.open(encoding="utf-8") as f:
                     profile_data = json.load(f)
                     ref_image = profile_data.get("reference_images", [str(default_img)])[0]
         except Exception as e:
@@ -469,7 +471,10 @@ async def create_reel_from_brief(
 
     # Style defaults
     style_prompts = {
-        "pixar": "Pixar 3D animation style, warm cinematic lighting, expressive character, Renderman quality",
+        "pixar": (
+            "Pixar 3D animation style, warm cinematic lighting, "
+            "expressive character, Renderman quality"
+        ),
         "cinematic": "cinematic feature film style, 8k resolution, dramatic lighting, detailed",
     }
     sp = style_prompts.get(style.lower(), style)
@@ -495,28 +500,25 @@ async def create_reel_from_brief(
 
     # Aligned timelines
     clips_seq = []
-    
+
     # 6. Build Clip Sequences (substitute placeholders for failures)
     for idx in range(len(scenes_text)):
-        # Try finding the success scene result
-        success_clip = None
-        for r in batch_res.results:
-            # Match by output path sequence or metadata
-            # We check if it matches duration or mapping
-            pass
-        
-        # We can map by index directly if order matches
         if idx < len(batch_res.results):
             success_clip = batch_res.results[idx].output_path
             clip_duration = batch_res.results[idx].duration_seconds
         else:
             # Generate placeholder black frame
             placeholder = settings.work_dir / f"placeholder_{session_id}_{idx}.mp4"
-            import subprocess
-            subprocess.run([
-                "ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c=black:s=1080x1920:d={scene_dur}",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", str(placeholder)
-            ], capture_output=True)
+            subprocess.run(  # noqa: S603
+                [
+                    ffmpeg_bin, "-y", "-f", "lavfi",
+                    "-i", f"color=c=black:s=1080x1920:d={scene_dur}",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(placeholder),
+                ],
+                capture_output=True,
+                check=True,
+                timeout=120,
+            )
             success_clip = str(placeholder)
             clip_duration = float(scene_dur)
 
@@ -529,13 +531,13 @@ async def create_reel_from_brief(
     # 7. Timeline assembly and captioned rendering
     logger.info("orchestrator_assembly_start")
     final_reel_path = validate_output_path(output_path, ".mp4")
-    
+
     reel_res = await assemble_reel(
         clips=clips_seq,
         voiceover_path=str(vo_file),
         bgm_path=None,
         output_path=str(final_reel_path),
-        aspect_ratio="9:16" if platform in ("instagram", "tiktok", "youtube-shorts") else "16:9",
+        aspect_ratio="9:16" if platform in {"instagram", "tiktok", "youtube-shorts"} else "16:9",
         add_captions=True,
     )
 
@@ -554,8 +556,7 @@ async def create_reel_from_brief(
     # Cleanup VO temp
     vo_file.unlink(missing_ok=True)
 
-    # Clean up scene files that were assembled
-    # Only keep final reel
+    # Clean up temporary placeholder clips
     for clip in clips_seq:
         if "placeholder" in clip.clip_path:
             Path(clip.clip_path).unlink(missing_ok=True)

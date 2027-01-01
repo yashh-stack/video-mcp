@@ -46,7 +46,11 @@ def doctor() -> None:
     ffmpeg_path = shutil.which("ffmpeg")
     ffprobe_path = shutil.which("ffprobe")
     ffmpeg_pass = ffmpeg_path is not None and ffprobe_path is not None
-    ffmpeg_info = f"ffmpeg found at {ffmpeg_path}" if ffmpeg_pass else "ffmpeg or ffprobe missing on PATH"
+    ffmpeg_info = (
+        f"ffmpeg found at {ffmpeg_path}"
+        if ffmpeg_pass
+        else "ffmpeg or ffprobe missing on PATH"
+    )
     _print_status("FFmpeg Dependency", ffmpeg_pass, ffmpeg_info)
 
     # 3. WORK_DIR writable check
@@ -79,8 +83,9 @@ def doctor() -> None:
     if not (py_pass and ffmpeg_pass and write_pass):
         _safe_echo("\n❌ Diagnostics failed. Please resolve the critical errors above.", err=True)
         sys.exit(1)
-        
+
     _safe_echo("\n🎉 Diagnostics passed! video-mcp is ready for production.")
+
 
 @main.command()
 @click.option("--image", required=True, help="Path to input image file.")
@@ -102,7 +107,6 @@ def generate(image: str, prompt: str, duration: int, provider: str, output: str 
                 provider=provider,
             )
             if output:
-                import shutil
                 shutil.copy(res.output_path, output)
                 res.output_path = output
             bar.update(100)
@@ -192,10 +196,30 @@ def providers() -> None:
     click.echo("Known AI video/audio generation providers:")
     
     provs = [
-        {"name": "kling", "env": "KLING_API_KEY", "cost": "10-20 credits/clip", "configured": settings.kling_api_key is not None},
-        {"name": "elevenlabs", "env": "ELEVENLABS_API_KEY", "cost": "1 credit/character", "configured": settings.elevenlabs_api_key is not None},
-        {"name": "hailuo", "env": "HAILUO_API_KEY", "cost": "15 credits/clip", "configured": settings.hailuo_api_key is not None},
-        {"name": "veo", "env": "VEO_API_KEY", "cost": "30 credits/clip", "configured": settings.veo_api_key is not None},
+        {
+            "name": "kling",
+            "env": "KLING_API_KEY",
+            "cost": "10-20 credits/clip",
+            "configured": settings.kling_api_key is not None,
+        },
+        {
+            "name": "elevenlabs",
+            "env": "ELEVENLABS_API_KEY",
+            "cost": "1 credit/character",
+            "configured": settings.elevenlabs_api_key is not None,
+        },
+        {
+            "name": "hailuo",
+            "env": "HAILUO_API_KEY",
+            "cost": "15 credits/clip",
+            "configured": settings.hailuo_api_key is not None,
+        },
+        {
+            "name": "veo",
+            "env": "VEO_API_KEY",
+            "cost": "30 credits/clip",
+            "configured": settings.veo_api_key is not None,
+        },
     ]
 
     for p in provs:

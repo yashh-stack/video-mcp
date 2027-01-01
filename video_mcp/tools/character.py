@@ -40,7 +40,10 @@ async def create_character_profile(
     logger.info("tool_call", tool_name="create_character_profile", character_name=character_name)
 
     if not reference_images:
-        raise MCPVideoError("Must provide at least one reference image path.", ErrorCode.INVALID_INPUT)
+        raise MCPVideoError(
+            "Must provide at least one reference image path.",
+            ErrorCode.INVALID_INPUT,
+        )
 
     # Validate all reference images
     validated_paths = []
@@ -74,15 +77,16 @@ async def create_character_profile(
     try:
         data = profile.model_dump()
         data["reference_images"] = validated_paths  # Store paths alongside metadata
-        with open(profile_path, "w", encoding="utf-8") as f:
+        with profile_path.open("w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
     except Exception as e:
         raise MCPVideoError(
             f"Failed to save character profile to disk: {e}",
             ErrorCode.INVALID_INPUT,
-        )
+        ) from e
 
     return profile
+
 
 async def load_character_profile(character_name: str) -> CharacterProfile:
     """
@@ -103,7 +107,7 @@ async def load_character_profile(character_name: str) -> CharacterProfile:
         )
 
     try:
-        with open(profile_path, encoding="utf-8") as f:
+        with profile_path.open(encoding="utf-8") as f:
             data = json.load(f)
         return CharacterProfile(
             profile_id=data["profile_id"],
@@ -116,9 +120,10 @@ async def load_character_profile(character_name: str) -> CharacterProfile:
         raise MCPVideoError(
             f"Failed to load character profile: {e}",
             ErrorCode.INVALID_INPUT,
-        )
+        ) from e
 
-async def generate_scene_with_character(
+
+async def generate_scene_with_character(  # noqa: PLR0917
     character_name: str,
     scene_description: str,
     camera: str = "medium close-up",
@@ -143,7 +148,7 @@ async def generate_scene_with_character(
         VideoResult containing clip file information.
     """
     logger.info("tool_call", tool_name="generate_scene_with_character", character=character_name)
-    
+
     # Load profile data
     profile_path = _get_profile_path(character_name)
     if not profile_path.exists():
@@ -153,7 +158,7 @@ async def generate_scene_with_character(
             hint="Run create_character_profile first.",
         )
 
-    with open(profile_path, encoding="utf-8") as f:
+    with profile_path.open(encoding="utf-8") as f:
         data = json.load(f)
 
     reference_images = data.get("reference_images", [])

@@ -6,9 +6,11 @@ import structlog
 from video_mcp.config import get_settings
 from video_mcp.guardrails import validate_input_path
 from video_mcp.models.results import AnalysisResult
+from video_mcp.tools.assemble import _has_audio_stream
 from video_mcp.tools.edit import get_video_properties
 
 logger = structlog.get_logger()
+
 
 async def video_quality_check(video_path: str) -> dict[str, Any]:
     """
@@ -22,7 +24,7 @@ async def video_quality_check(video_path: str) -> dict[str, Any]:
     """
     validated_path = validate_input_path(video_path)
     props = get_video_properties(validated_path)
-    
+
     # Check bitrate using ffprobe format info
     bitrate = 0
     try:
@@ -30,21 +32,19 @@ async def video_quality_check(video_path: str) -> dict[str, Any]:
             "ffprobe", "-v", "error",
             "-show_entries", "format=bit_rate",
             "-of", "csv=p=0",
-            str(validated_path)
+            str(validated_path),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)  # noqa: S603
         val = res.stdout.strip()
         if val and val != "N/A":
             bitrate = int(val)
     except Exception:
         bitrate = 1500000  # Default 1.5 Mbps fallback
 
-    # Check audio presence
-    from video_mcp.tools.assemble import _has_audio_stream
     has_audio = _has_audio_stream(validated_path)
 
     issues: list[str] = []
-    
+
     # 1. Check Resolution
     width, height = props["width"], props["height"]
     min_dim = min(width, height)
@@ -59,7 +59,9 @@ async def video_quality_check(video_path: str) -> dict[str, Any]:
     # 3. Check Duration
     duration = props["duration"]
     if duration > 60.0:
-        issues.append(f"Duration {duration:.1f}s exceeds standard 60-second limit for short reels.")
+        issues.append(
+            f"Duration {duration:.1f}s exceeds standard 60-second limit for short reels."
+        )
 
     # 4. Check Audio
     if not has_audio:
@@ -82,6 +84,7 @@ async def video_quality_check(video_path: str) -> dict[str, Any]:
         "metrics": metrics,
     }
 
+
 async def analyze_video(video_path: str) -> AnalysisResult:
     """
     Perform deep analysis of video scene composition and extract keyframe storyboards.
@@ -99,8 +102,6 @@ async def analyze_video(video_path: str) -> AnalysisResult:
     props = get_video_properties(validated_path)
     dur = props["duration"]
 
-    # Detect scene cuts / black frames or simulate scene structure
-    # For robust, platform-agnostic storyboard execution:
     # Segment video into equal slices (e.g. at start, middle, and end) and extract thumbnails
     num_scenes = 3 if dur > 5 else 1
     scenes = []
@@ -111,7 +112,7 @@ async def analyze_video(video_path: str) -> AnalysisResult:
         offset = (dur / num_scenes) * i + (dur / (num_scenes * 2))
         thumb_name = f"thumb_{validated_path.stem}_{i}.jpg"
         thumb_path = settings.work_dir / thumb_name
-        
+
         # ffmpeg -ss seek and extract 1 frame
         cmd = [
             "ffmpeg", "-y",
@@ -119,11 +120,11 @@ async def analyze_video(video_path: str) -> AnalysisResult:
             "-i", str(validated_path),
             "-vframes", "1",
             "-q:v", "2",
-            str(thumb_path)
+            str(thumb_path),
         ]
-        
+
         try:
-            subprocess.run(cmd, capture_output=True, text=True, check=True)
+            subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)  # noqa: S603
             thumbnails.append(str(thumb_path))
             scenes.append({
                 "scene_index": i + 1,

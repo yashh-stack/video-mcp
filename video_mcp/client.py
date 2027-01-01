@@ -39,6 +39,24 @@ from video_mcp.models.results import (
     VideoResult,
 )
 from video_mcp.models.schemas import ClipSequence, SceneRequest
+from video_mcp.tools.analyze import analyze_video as _analyze_video_impl
+from video_mcp.tools.analyze import video_quality_check as _video_quality_check_impl
+from video_mcp.tools.assemble import assemble_reel as _assemble_reel_impl
+from video_mcp.tools.audio import normalize_audio as _normalize_audio_impl
+from video_mcp.tools.character import create_character_profile as _create_character_profile_impl
+from video_mcp.tools.character import (
+    generate_scene_with_character as _generate_scene_with_character_impl,
+)
+from video_mcp.tools.character import load_character_profile as _load_character_profile_impl
+from video_mcp.tools.discovery import search_tools as _search_tools_impl
+from video_mcp.tools.edit import add_subtitles as _add_subtitles_impl
+from video_mcp.tools.edit import resize_to_platform as _resize_to_platform_impl
+from video_mcp.tools.edit import trim_clip as _trim_clip_impl
+from video_mcp.tools.generate import batch_generate_scenes as _batch_generate_scenes_impl
+from video_mcp.tools.generate import check_generation_job as _check_generation_job_impl
+from video_mcp.tools.generate import create_reel_from_brief as _create_reel_from_brief_impl
+from video_mcp.tools.generate import generate_video_from_image as _generate_video_from_image_impl
+from video_mcp.tools.generate import generate_voiceover as _generate_voiceover_impl
 
 
 class Client:
@@ -55,9 +73,8 @@ class Client:
         character_name: str | None = None,
         output_path: str | None = None,
     ) -> ReelResult:
-        from video_mcp.tools.generate import create_reel_from_brief
         return asyncio.run(
-            create_reel_from_brief(
+            _create_reel_from_brief_impl(
                 script=script,
                 style=style,
                 platform=platform,
@@ -78,9 +95,8 @@ class Client:
         model: str = "auto",
         audio_prompt: str | None = None,
     ) -> VideoResult:
-        from video_mcp.tools.generate import generate_video_from_image
         return asyncio.run(
-            generate_video_from_image(
+            _generate_video_from_image_impl(
                 image_path=image_path,
                 motion_prompt=motion_prompt,
                 duration=duration,
@@ -98,9 +114,8 @@ class Client:
         speed: float = 0.95,
         output_path: str | None = None,
     ) -> AudioResult:
-        from video_mcp.tools.generate import generate_voiceover
         return asyncio.run(
-            generate_voiceover(
+            _generate_voiceover_impl(
                 script=script,
                 voice_id=voice_id,
                 speed=speed,
@@ -114,9 +129,8 @@ class Client:
         provider: str = "kling",
         max_concurrent: int = 4,
     ) -> BatchResult:
-        from video_mcp.tools.generate import batch_generate_scenes
         return asyncio.run(
-            batch_generate_scenes(
+            _batch_generate_scenes_impl(
                 scenes=scenes,
                 provider=provider,
                 max_concurrent=max_concurrent,
@@ -133,9 +147,8 @@ class Client:
         aspect_ratio: str = "9:16",
         add_captions: bool = True,
     ) -> VideoResult:
-        from video_mcp.tools.assemble import assemble_reel
         return asyncio.run(
-            assemble_reel(
+            _assemble_reel_impl(
                 clips=clips,
                 voiceover_path=voiceover_path,
                 bgm_path=bgm_path,
@@ -156,9 +169,8 @@ class Client:
         duration: int = 5,
         aspect_ratio: str = "9:16",
     ) -> VideoResult:
-        from video_mcp.tools.character import generate_scene_with_character
         return asyncio.run(
-            generate_scene_with_character(
+            _generate_scene_with_character_impl(
                 character_name=character_name,
                 scene_description=scene_description,
                 camera=camera,
@@ -175,9 +187,8 @@ class Client:
         character_name: str,
         style: str = "pixar",
     ) -> CharacterProfile:
-        from video_mcp.tools.character import create_character_profile
         return asyncio.run(
-            create_character_profile(
+            _create_character_profile_impl(
                 reference_images=reference_images,
                 character_name=character_name,
                 style=style,
@@ -185,8 +196,7 @@ class Client:
         )
 
     def load_character_profile(self, character_name: str) -> CharacterProfile:
-        from video_mcp.tools.character import load_character_profile
-        return asyncio.run(load_character_profile(character_name=character_name))
+        return asyncio.run(_load_character_profile_impl(character_name=character_name))
 
     def trim_clip(
         self,
@@ -196,9 +206,8 @@ class Client:
         end_time: float | None = None,
         output_path: str | None = None,
     ) -> VideoResult:
-        from video_mcp.tools.edit import trim_clip
         return asyncio.run(
-            trim_clip(
+            _trim_clip_impl(
                 input_path=input_path,
                 start_time=start_time,
                 duration=duration,
@@ -214,9 +223,8 @@ class Client:
         style: str = "bold_white",
         output_path: str | None = None,
     ) -> VideoResult:
-        from video_mcp.tools.edit import add_subtitles
         return asyncio.run(
-            add_subtitles(
+            _add_subtitles_impl(
                 video_path=video_path,
                 srt_path=srt_path,
                 style=style,
@@ -230,9 +238,8 @@ class Client:
         platform: str = "instagram-reel",
         output_path: str | None = None,
     ) -> VideoResult:
-        from video_mcp.tools.edit import resize_to_platform
         return asyncio.run(
-            resize_to_platform(
+            _resize_to_platform_impl(
                 input_path=input_path,
                 platform=platform,
                 output_path=output_path,
@@ -245,9 +252,8 @@ class Client:
         target_lufs: float = -14.0,
         output_path: str | None = None,
     ) -> VideoResult:
-        from video_mcp.tools.audio import normalize_audio
         return asyncio.run(
-            normalize_audio(
+            _normalize_audio_impl(
                 input_path=input_path,
                 target_lufs=target_lufs,
                 output_path=output_path,
@@ -255,17 +261,13 @@ class Client:
         )
 
     def video_quality_check(self, video_path: str) -> dict[str, Any]:
-        from video_mcp.tools.analyze import video_quality_check
-        return asyncio.run(video_quality_check(video_path=video_path))
+        return asyncio.run(_video_quality_check_impl(video_path=video_path))
 
     def analyze_video(self, video_path: str) -> AnalysisResult:
-        from video_mcp.tools.analyze import analyze_video
-        return asyncio.run(analyze_video(video_path=video_path))
+        return asyncio.run(_analyze_video_impl(video_path=video_path))
 
     def check_generation_job(self, job_id: str) -> JobStatus:
-        from video_mcp.tools.generate import check_generation_job
-        return asyncio.run(check_generation_job(job_id=job_id))
+        return asyncio.run(_check_generation_job_impl(job_id=job_id))
 
     def search_tools(self, query: str) -> dict[str, Any]:
-        from video_mcp.tools.discovery import search_tools
-        return asyncio.run(search_tools(query=query))
+        return asyncio.run(_search_tools_impl(query=query))
